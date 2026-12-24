@@ -3,6 +3,7 @@ import hashlib
 import ipaddress
 import json
 import logging
+import math
 import os
 import socket
 import sqlite3
@@ -196,6 +197,11 @@ def always_raise_for_request_errors(f: Callable[..., req.Response]):
     return g
 
 
+# Seconds without an answer after which a watcher gives up on a request and
+# tries again later, so that it can't hang on a server that went silent.
+DEFAULT_WATCHER_TIMEOUT = 10.0
+
+
 class ActivityWatchClient:
     def __init__(
         self,
@@ -205,6 +211,7 @@ class ActivityWatchClient:
         port=None,
         protocol="http",
         profile: Optional[str] = None,
+        request_timeout: Optional[float] = None,
     ) -> None:
         """
         A handy wrapper around the aw-server REST API. The recommended way of interacting with the server.
@@ -228,6 +235,10 @@ class ActivityWatchClient:
         self.profile = resolved
         self.testing = is_testing(resolved)
 
+        # Limit for every request; None limits only what a watcher waits for.
+        self.request_timeout = (
+            None if request_timeout is None else self._validate_timeout(request_timeout)
+        )
         self.client_name = client_name
         self.client_hostname = socket.gethostname()
 
@@ -306,6 +317,25 @@ class ActivityWatchClient:
     #   Get/Post base requests
     #
 
+    @staticmethod
+    def _validate_timeout(timeout: float) -> float:
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("HTTP timeout must be finite and greater than zero")
+        return timeout
+
+    def _http_timeout(self, timeout: Optional[float]) -> Optional[float]:
+        """The caller's limit, or else the client's, which may be none at all."""
+        return (
+            self.request_timeout if timeout is None else self._validate_timeout(timeout)
+        )
+
+    @property
+    def _watcher_timeout(self) -> float:
+        """Limit for what a watcher waits for: heartbeats, buckets and get_info."""
+        if self.request_timeout is None:
+            return DEFAULT_WATCHER_TIMEOUT
+        return self.request_timeout
+
     def _url(self, endpoint: str):
         return f"{self.server_address}/api/0/{endpoint}"
 
@@ -327,7 +357,7 @@ class ActivityWatchClient:
             params=params,
             headers=self._headers(),
             proxies=self._proxies,
-            timeout=timeout,
+            timeout=self._http_timeout(timeout),
         )
 
     @always_raise_for_request_errors
@@ -336,6 +366,8 @@ class ActivityWatchClient:
         endpoint: str,
         data: Union[List[Any], Dict[str, Any]],
         params: Optional[dict] = None,
+        *,
+        timeout: Optional[float] = None,
     ) -> req.Response:
         headers = self._headers(
             {"Content-type": "application/json", "charset": "utf-8"}
@@ -346,10 +378,13 @@ class ActivityWatchClient:
             headers=headers,
             params=params,
             proxies=self._proxies,
+            timeout=self._http_timeout(timeout),
         )
 
     @always_raise_for_request_errors
-    def _delete(self, endpoint: str, data: Any = None) -> req.Response:
+    def _delete(
+        self, endpoint: str, data: Any = None, *, timeout: Optional[float] = None
+    ) -> req.Response:
         if data is None:
             data = {}
         headers = self._headers({"Content-type": "application/json"})
@@ -358,11 +393,14 @@ class ActivityWatchClient:
             data=json.dumps(data),
             headers=headers,
             proxies=self._proxies,
+            timeout=self._http_timeout(timeout),
         )
 
     def get_info(self, timeout: Optional[float] = None):
         """Returns a dict currently containing the keys 'hostname' and 'testing'."""
         endpoint = "info"
+        if timeout is None:
+            timeout = self._watcher_timeout
         return self._get(endpoint, timeout=timeout).json()
 
     #
@@ -561,7 +599,7 @@ class ActivityWatchClient:
                 "hostname": self.client_hostname,
                 "type": event_type,
             }
-            self._post(endpoint, data)
+            self._post(endpoint, data, timeout=self._watcher_timeout)
 
     def delete_bucket(self, bucket_id: str, force: bool = False):
         """Delete a bucket and all its events.
@@ -572,6 +610,11 @@ class ActivityWatchClient:
         and rejected the delete with 401 without it.
         """
         self._delete(f"buckets/{bucket_id}" + ("?force=1" if force else ""))
+        # Otherwise the next reconnect would create it again.
+        queue = self.request_queue
+        queue._registered_buckets = [
+            b for b in queue._registered_buckets if b.id != bucket_id
+        ]
 
     # @deprecated
     def setup_bucket(self, bucket_id: str, event_type: str):
@@ -579,15 +622,15 @@ class ActivityWatchClient:
 
     # Import & export
 
-    def export_all(self) -> dict:
-        return self._get("export").json()
+    def export_all(self, *, timeout: Optional[float] = None) -> dict:
+        return self._get("export", timeout=timeout).json()
 
-    def export_bucket(self, bucket_id) -> dict:
-        return self._get(f"buckets/{bucket_id}/export").json()
+    def export_bucket(self, bucket_id, *, timeout: Optional[float] = None) -> dict:
+        return self._get(f"buckets/{bucket_id}/export", timeout=timeout).json()
 
-    def import_bucket(self, bucket: dict) -> None:
+    def import_bucket(self, bucket: dict, *, timeout: Optional[float] = None) -> None:
         endpoint = "import"
-        self._post(endpoint, {"buckets": {bucket["id"]: bucket}})
+        self._post(endpoint, {"buckets": {bucket["id"]: bucket}}, timeout=timeout)
 
     #
     #   Query (server-side transformation)
@@ -599,6 +642,8 @@ class ActivityWatchClient:
         timeperiods: List[Tuple[datetime, datetime]],
         name: Optional[str] = None,
         cache: Optional[bool] = None,
+        *,
+        timeout: Optional[float] = None,
     ) -> List[Any]:
         endpoint = "query/"
         params = {}  # type: Dict[str, Any]
@@ -629,7 +674,7 @@ class ActivityWatchClient:
             ],
             "query": query.split("\n"),
         }
-        response = self._post(endpoint, data, params=params)
+        response = self._post(endpoint, data, params=params, timeout=timeout)
         return response.json()
 
     #
@@ -686,8 +731,14 @@ class ActivityWatchClient:
             # Throw away old thread object, create new one since same thread cannot be started twice.
             # Also do this after a failed write so reconnect() remains usable; the
             # heartbeat caches above retain only the intervals still needing a write.
+            old_queue = self.request_queue
             self.request_queue = RequestQueue(
-                self, persistqueue_path=self.request_queue.persistqueue_path
+                self, persistqueue_path=old_queue.persistqueue_path
+            )
+            # Registrations survive the swap: a stop during bucket creation skips
+            # the remaining buckets, which the next connect() must still create.
+            self.request_queue._registered_buckets = list(
+                old_queue._registered_buckets
             )
             # Reset so warn-before-connect fires again if user calls queued ops before reconnecting
             self._warned_queue_before_connect = False
@@ -698,15 +749,30 @@ class ActivityWatchClient:
                 "disconnect() is called again and are lost if the process exits"
             )
 
-    def wait_for_start(self, timeout: int = 10) -> None:
-        """Wait for the server to start by trying to get the server info."""
+    def wait_for_start(self, timeout: float = 10) -> None:
+        """Wait for server info, limiting each attempt to the remaining budget.
+
+        Connect/read inactivity timeouts do not impose a total deadline on DNS,
+        redirects or a peer that keeps sending response bytes.
+        """
+        self._validate_timeout(timeout)
         deadline = monotonic() + timeout
         sleep_time = 0.1
         while True:
+            remaining = deadline - monotonic()
+            # Always attempt a probe, even once the budget is spent: the final
+            # attempt is what detects a server that came up during the last
+            # backoff interval (aw-client#132). Every probe gets at least a
+            # small floor timeout, so a sliver of remaining budget cannot hand
+            # the last attempt a ~1 ms timeout that a just-started server
+            # cannot meet. The call can therefore overrun by one connect plus
+            # one read floor timeout (~0.2 s at the default). This is the
+            # documented contract in README "HTTP timeouts"; do not skip the
+            # probe or the floor to save the overrun.
+            # Requests applies the scalar separately to connect and read.
+            probe_timeout = min(self._watcher_timeout, max(remaining / 2, 0.1))
             try:
-                # Bound each probe by the time left: a proxy can hold a request
-                # open far longer than the caller's timeout.
-                self.get_info(timeout=max(deadline - monotonic(), 0.1))
+                self.get_info(timeout=probe_timeout)
                 return
             except (
                 req.exceptions.ConnectionError,
@@ -921,6 +987,8 @@ class RequestQueue(threading.Thread):
 
     def _create_buckets(self) -> None:
         for bucket in self._registered_buckets:
+            if self.should_stop():
+                break
             self.client.create_bucket(bucket.id, bucket.type)
 
     def _try_connect(self) -> bool:
@@ -970,8 +1038,14 @@ class RequestQueue(threading.Thread):
             self.wait(0.2)  # seconds to wait before re-polling the empty queue
             return
 
+        # Custom queue clients (no ActivityWatchClient base) may lack the
+        # watcher limit and a `timeout` parameter; call them as before.
+        timeout = getattr(self.client, "_watcher_timeout", None)
         try:
-            self.client._post(request.endpoint, request.data)
+            if timeout is None:
+                self.client._post(request.endpoint, request.data)
+            else:
+                self.client._post(request.endpoint, request.data, timeout=timeout)
         except (req.exceptions.ConnectionError, req.exceptions.Timeout):
             # Triggered by:
             #   - server not running (connection refused)
@@ -985,7 +1059,7 @@ class RequestQueue(threading.Thread):
             # wait a bit before retrying, so we don't spam the server (or logs), see:
             #  - https://github.com/ActivityWatch/activitywatch/issues/815
             #  - https://github.com/ActivityWatch/activitywatch/issues/756#issuecomment-1266662861
-            sleep(0.5)
+            self.wait(0.5)
             return
         except req.RequestException as e:
             # NOTE: `e.response is not None` matters: Response.__bool__ is
@@ -1021,7 +1095,7 @@ class RequestQueue(threading.Thread):
         self._task_done()
 
     def run(self) -> None:
-        self._stop_event.clear()
+        # A Thread can only start once; never erase a stop requested during bootstrap.
         while not self.should_stop():
             # Connect
             while not self._try_connect():
@@ -1067,7 +1141,8 @@ class RequestQueue(threading.Thread):
 
     def register_bucket(self, bucket_id: str, event_type: str) -> None:
         bucket = Bucket(bucket_id, event_type)
-        self._registered_buckets.append(bucket)
+        if bucket not in self._registered_buckets:
+            self._registered_buckets.append(bucket)
 
         if not self.connected:
             return
