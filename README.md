@@ -31,6 +31,20 @@ To install from a cloned version:
 
 ## Usage
 
+### Graceful shutdown of queued heartbeats
+
+Stop heartbeat-producing threads before calling `disconnect()`.
+`disconnect()` (also called when leaving `with client:`) persists the final
+premerged heartbeat interval before stopping the queue worker. It preserves
+only activity already observed; it does not extend an interval to shutdown
+time or wait for the server to receive the queue. Abrupt termination such as
+SIGKILL or power loss can still lose heartbeat state held only in memory.
+
+If storage rejects a pending heartbeat, `disconnect()` stops the worker and
+logs an error without raising. Unwritten intervals remain in that client object
+for retry: recover storage and call `disconnect()` again before exiting.
+Successfully queued intervals are not queued a second time.
+
 For the CLI:
 
 ```
@@ -94,6 +108,24 @@ Local API-key discovery and proxy bypass use the configured URL's actual host
 and port, not the default loopback address. Remote URLs do not receive a key
 read from the local server configuration.
 
+## Query categories: migration note
+
+`QueryParams`, `DesktopQueryParams` and `AndroidQueryParams` now default
+`classes` to `None`, meaning "fetch categories from server settings". Previously,
+`classes=[]` was also a fetch sentinel; it now explicitly means "no categories",
+so events receive `["Uncategorized"]`. This also applies when forwarding
+`classes` through `multideviceHostParams` and building multidevice queries.
+
+If your caller passes `classes=[]` to request server-side categories, omit the
+argument or pass `classes=None` instead. Code that reads `params.classes` before
+query construction must handle `None` rather than assuming it is iterable.
+Category filters still apply: `filter_classes=[["Work"]]` with `classes=[]`
+returns no events, while `filter_classes=[["Uncategorized"]]` selects them.
+
+`get_classes()` also preserves a stored empty list (including the JSON string
+`"[]"`) instead of substituting default rules. Missing, malformed or unavailable
+settings still fall back to defaults.
+
 ## Server behind a login
 
 If the server sits behind a reverse proxy that asks for a username and password
@@ -155,6 +187,27 @@ remains caller-owned, including responsibility for destination isolation.
 Do not run an old client release against the same queue directories while
 retargeting servers: old versions do not enforce this destination boundary.
 This change does not alter queue payloads, retry/drop policy or dispatch order.
+
+## HTTP timeouts
+
+A watcher doesn't wait for ever on a server that accepts a request and never
+answers: queued heartbeats, bucket creation and `get_info` give up after 10 seconds
+without a byte. The heartbeat stays in the queue on disk and is sent again later.
+
+All other calls (queries, exports, reading and inserting events) have no limit
+unless you set one:
+
+* `ActivityWatchClient(..., request_timeout=30)` limits every request, including
+  those of a watcher. On the command line: `aw-client --request-timeout 30 ...`.
+* `query`, `import_bucket`, `export_bucket`, `export_all` and `get_info` take
+  `timeout=` for one call.
+
+A limit that is reached raises `requests.Timeout`. It counts the time without any
+answer, separately for connecting and for reading, so a slow answer that keeps
+coming is not cut off.
+
+`wait_for_start(timeout=10)` can overrun by about 0.2 seconds, for one last try.
+`disconnect()` waits for the request in progress and leaves the rest on disk.
 
 ## Debugging
 
