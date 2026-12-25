@@ -1,5 +1,6 @@
 import functools
 import hashlib
+import inspect
 import ipaddress
 import json
 import logging
@@ -41,7 +42,7 @@ from aw_core.dirs import get_data_dir
 from aw_core.models import Event
 from aw_transform.heartbeats import heartbeat_merge
 
-from .config import load_config, load_local_server_api_key
+from .config import load_config, load_local_server_api_key, shipped_commit_interval
 from .profile import (
     DEFAULT_PROFILE,
     export_profile,
@@ -204,6 +205,24 @@ def always_raise_for_request_errors(f: Callable[..., req.Response]):
 DEFAULT_WATCHER_TIMEOUT = 10.0
 
 
+def _accepts_timeout(post: Callable[..., Any]) -> bool:
+    """Whether ``post`` takes a ``timeout`` keyword (a subclass may predate it)."""
+    try:
+        params = inspect.signature(post).parameters.values()
+    except (TypeError, ValueError):
+        return True
+    return any(
+        p.kind is inspect.Parameter.VAR_KEYWORD
+        or (p.name == "timeout" and p.kind in (p.KEYWORD_ONLY, p.POSITIONAL_OR_KEYWORD))
+        for p in params
+    )
+
+
+def _callers_limit(timeout: Optional[float]) -> Dict[str, Any]:
+    """The caller's limit, passed on only when there is one."""
+    return {} if timeout is None else {"timeout": timeout}
+
+
 class ActivityWatchClient:
     def __init__(
         self,
@@ -304,6 +323,10 @@ class ActivityWatchClient:
         self.instance = SingleInstance(instance_name)
 
         self.commit_interval = client_config["commit_interval"]
+        # The longer offline interval replaces only the shipped default. A
+        # commit_interval set in aw-client.toml (e.g. 0, to lose nothing on a
+        # kill) is kept while the server is away too.
+        self._shipped_commit_interval = shipped_commit_interval(client_key)
 
         self.request_queue = RequestQueue(self)
         # Dict of each last heartbeat in each bucket
@@ -337,6 +360,16 @@ class ActivityWatchClient:
         if self.request_timeout is None:
             return DEFAULT_WATCHER_TIMEOUT
         return self.request_timeout
+
+    def _watcher_post(self, endpoint: str, data: Union[List[Any], Dict[str, Any]]):
+        """POST for a watcher, limited by ``_watcher_timeout``.
+
+        A subclass may override ``_post`` with the older signature, which has
+        no ``timeout`` parameter; it is called the way it always was.
+        """
+        if _accepts_timeout(self._post):
+            return self._post(endpoint, data, timeout=self._watcher_timeout)
+        return self._post(endpoint, data)
 
     def _url(self, endpoint: str):
         return f"{self.server_address}/api/0/{endpoint}"
@@ -520,7 +553,12 @@ class ActivityWatchClient:
         _commit_interval = (
             commit_interval if commit_interval is not None else self.commit_interval
         )
-        if queued and commit_interval is None and not self.request_queue.connected:
+        if (
+            queued
+            and commit_interval is None
+            and self.commit_interval == self._shipped_commit_interval
+            and self.request_queue.server_away
+        ):
             _commit_interval = max(_commit_interval, _OFFLINE_COMMIT_INTERVAL)
 
         if queued:
@@ -601,7 +639,7 @@ class ActivityWatchClient:
                 "hostname": self.client_hostname,
                 "type": event_type,
             }
-            self._post(endpoint, data, timeout=self._watcher_timeout)
+            self._watcher_post(endpoint, data)
 
     def delete_bucket(self, bucket_id: str, force: bool = False):
         """Delete a bucket and all its events.
@@ -625,14 +663,16 @@ class ActivityWatchClient:
     # Import & export
 
     def export_all(self, *, timeout: Optional[float] = None) -> dict:
-        return self._get("export", timeout=timeout).json()
+        return self._get("export", **_callers_limit(timeout)).json()
 
     def export_bucket(self, bucket_id, *, timeout: Optional[float] = None) -> dict:
-        return self._get(f"buckets/{bucket_id}/export", timeout=timeout).json()
+        endpoint = f"buckets/{bucket_id}/export"
+        return self._get(endpoint, **_callers_limit(timeout)).json()
 
     def import_bucket(self, bucket: dict, *, timeout: Optional[float] = None) -> None:
         endpoint = "import"
-        self._post(endpoint, {"buckets": {bucket["id"]: bucket}}, timeout=timeout)
+        data = {"buckets": {bucket["id"]: bucket}}
+        self._post(endpoint, data, **_callers_limit(timeout))
 
     #
     #   Query (server-side transformation)
@@ -676,7 +716,7 @@ class ActivityWatchClient:
             ],
             "query": query.split("\n"),
         }
-        response = self._post(endpoint, data, params=params, timeout=timeout)
+        response = self._post(endpoint, data, params=params, **_callers_limit(timeout))
         return response.json()
 
     #
@@ -757,7 +797,8 @@ class ActivityWatchClient:
         Connect/read inactivity timeouts do not impose a total deadline on DNS,
         redirects or a peer that keeps sending response bytes.
         """
-        self._validate_timeout(timeout)
+        if math.isnan(timeout):
+            raise ValueError("wait_for_start timeout must not be NaN")
         deadline = monotonic() + timeout
         sleep_time = 0.1
         while True:
@@ -845,6 +886,8 @@ class RequestQueue(threading.Thread):
     # requests are kept in the queue and retried (dropped on anything else).
     # 503 in particular is sent by aw-server when the heartbeat lock times out.
     RETRY_STATUS_CODES = {429, 500, 502, 503, 504}
+    # Statuses a reverse proxy sends while the server behind it is not up.
+    BACKEND_AWAY_STATUS_CODES = {502, 503, 504}
 
     def __init__(
         self,
@@ -856,6 +899,9 @@ class RequestQueue(threading.Thread):
         self.client = client
 
         self.connected = False
+        # Whether the last request got no answer. `connected` can't tell: with no
+        # registered buckets, reconnecting succeeds without asking the server.
+        self._unanswered = False
         self._stop_event = threading.Event()
 
         # Buckets that will have events queued to them, will be created if they don't exist
@@ -991,6 +1037,11 @@ class RequestQueue(threading.Thread):
 
         return self.connected
 
+    @property
+    def server_away(self) -> bool:
+        """Whether requests queued now will have to wait for the server."""
+        return self._unanswered or not self.connected
+
     def wait(self, seconds) -> bool:
         return self._stop_event.wait(seconds)
 
@@ -1026,14 +1077,15 @@ class RequestQueue(threading.Thread):
             self.wait(0.2)  # seconds to wait before re-polling the empty queue
             return
 
-        # Custom queue clients (no ActivityWatchClient base) may lack the
-        # watcher limit and a `timeout` parameter; call them as before.
-        timeout = getattr(self.client, "_watcher_timeout", None)
+        # Custom queue clients (no ActivityWatchClient base) have no watcher
+        # limit; call their `_post` as before.
+        watcher_post = getattr(self.client, "_watcher_post", None)
         try:
-            if timeout is None:
+            if watcher_post is None:
                 self.client._post(request.endpoint, request.data)
             else:
-                self.client._post(request.endpoint, request.data, timeout=timeout)
+                watcher_post(request.endpoint, request.data)
+            self._unanswered = False
         except (req.exceptions.ConnectionError, req.exceptions.Timeout):
             # Triggered by:
             #   - server not running (connection refused)
@@ -1041,6 +1093,7 @@ class RequestQueue(threading.Thread):
             # Keep the request in the queue and go back to waiting for the
             # server to become available (the run loop reconnects).
             self.connected = False
+            self._unanswered = True
             logger.warning(
                 "Connection refused or timeout, will queue requests until connection is available."
             )
@@ -1054,6 +1107,12 @@ class RequestQueue(threading.Thread):
             # False for any non-2xx status, so a plain `if e.response` never
             # matches an error response.
             response = e.response
+            # A reverse proxy answers 502/503/504 while aw-server is down (see
+            # wait_for_start), so those don't count as the server answering.
+            self._unanswered = (
+                response is None
+                or response.status_code in self.BACKEND_AWAY_STATUS_CODES
+            )
             status_code = response.status_code if response is not None else None
             if response is not None and status_code in self.RETRY_STATUS_CODES:
                 # Transient server-side problem (busy, overloaded, restarting
