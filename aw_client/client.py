@@ -53,6 +53,12 @@ from .singleinstance import SingleInstance
 
 # Per-bucket cap on heartbeats held in memory while queue writes fail (e.g. disk full)
 _MAX_UNQUEUED_HEARTBEATS = 1000
+# Default commit interval while the server is away. Every commit becomes one
+# queued request that is replayed when the server returns, so committing every
+# few seconds turns days away into hours of catching up. This is also the most a
+# watcher loses when it is stopped without disconnect() (e.g. SIGTERM), so keep
+# it short.
+_OFFLINE_COMMIT_INTERVAL = 60.0
 
 # FIXME: This line is probably badly placed
 logging.getLogger("requests").setLevel(logging.WARNING)
@@ -476,6 +482,8 @@ class ActivityWatchClient:
         _commit_interval = (
             commit_interval if commit_interval is not None else self.commit_interval
         )
+        if queued and commit_interval is None and not self.request_queue.connected:
+            _commit_interval = max(_commit_interval, _OFFLINE_COMMIT_INTERVAL)
 
         if queued:
             self._warn_queue_before_connect()
